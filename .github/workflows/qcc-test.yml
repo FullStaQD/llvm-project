@@ -1,0 +1,133 @@
+# Tests our patches on fullstaqd-qisa (the HiSEP-Q / XQV support in the RISC-V backend), plus the
+# upstream tests around them.
+#
+# This workflow only exists on our fork FullStaQD/llvm-project, LLVM's own workflows are disabled
+# there. qcc's patch export leaves out .github, see qcc's third-party/llvm/README.md.
+name: qcc test
+
+on:
+  pull_request:
+    branches: [fullstaqd-qisa]
+  push:
+    branches: [fullstaqd-qisa]
+  # Keeps the ccache of fullstaqd-qisa alive: GitHub evicts caches that were not accessed for 7
+  # days. Note: GitHub disables scheduled workflows after 60 days without activity in the repo.
+  schedule:
+    - cron: "23 3 * * 1,4" # Mondays and Thursdays
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read # Needed to fetch code
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  # LLVM builds with precompiled headers, and ccache refuses to cache those compiles without this
+  # (it is what LLVM_CCACHE_BUILD=ON would set). The clang flag -fno-pch-timestamp that ccache also
+  # needs is added by LLVM itself.
+  CCACHE_SLOPPINESS: pch_defines,time_macros
+  # The repo's cache limit is 10 GB and every run saves a new entry, so keep this well below that.
+  # A full build needs about 0.4 GB; compare with the ccache -s output if in doubt.
+  CCACHE_MAXSIZE: 1G
+
+jobs:
+  test:
+    name: Test
+    # Linux x86_64 with clang, lld and assertions: the same setup as LLVM's own pre-merge CI and the
+    # fastest way to build LLVM.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ccache clang lld ninja-build
+          cmake --version
+          clang --version
+          ccache --version
+
+      # Drop large preinstalled toolchains to make room for the build.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      # Restores the newest ccache: from earlier runs of this PR first, then from fullstaqd-qisa.
+      - name: Restore ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-
+
+      # Only what the tests need: the RISC-V target and clang (our patches touch a clang driver
+      # test). zlib, zstd and libxml2 are off as in qcc's LLVM presets, which also makes the build
+      # independent of the libraries on the runner image.
+      - name: Configure
+        run: |
+          cmake -G Ninja -S llvm -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_ENABLE_ASSERTIONS=ON \
+            -DLLVM_ENABLE_PROJECTS=clang \
+            -DLLVM_TARGETS_TO_BUILD=RISCV \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_ENABLE_LIBXML2=OFF \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DLLVM_ENABLE_LLD=ON \
+            -DLLVM_PARALLEL_LINK_JOBS=2 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      # Builds everything the test steps need. The check targets depend on the tools their tests
+      # use; LIT_OPTS=--no-execute builds those without running the tests yet.
+      #
+      # The step timeout stays below the job's, so the ccache is still saved when a cold build takes
+      # too long. A re-run then continues from there.
+      - name: Build
+        id: build
+        timeout-minutes: 300
+        run: |
+          ccache -z
+          LIT_OPTS=--no-execute cmake --build build --target \
+            check-llvm-codegen-riscv check-llvm-mc-riscv clang TargetParserTests
+
+      # These two also run when the build failed or timed out (always()), so a re-run can pick up
+      # where the compiler cache left off.
+      - name: Show ccache statistics
+        if: always() && steps.build.outcome != 'skipped'
+        run: ccache -s
+
+      - name: Save ccache
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # The test steps run whenever the build succeeded, even if an earlier test step failed.
+
+      - name: Test LLVM (RISC-V CodeGen and MC)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cmake --build build --target check-llvm-codegen-riscv check-llvm-mc-riscv -- -k 0
+
+      - name: Test TargetParser (unit tests)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: build/unittests/TargetParser/TargetParserTests --gtest_brief=1
+
+      # Only the RISC-V tests: they are the ones around our patches, and most others need more tools
+      # than the clang binary.
+      - name: Test clang (RISC-V Driver and Preprocessor)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: build/bin/llvm-lit -sv clang/test/Driver/*riscv* clang/test/Preprocessor/*riscv*
