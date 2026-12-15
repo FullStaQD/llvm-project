@@ -1,8 +1,4 @@
-# Tests our patches on fullstaqd-qisa (the HiSEP-Q / XQV support in the RISC-V backend), plus the
-# upstream tests around them.
-#
-# This workflow only exists on our fork FullStaQD/llvm-project, LLVM's own workflows are disabled
-# there. qcc's patch export leaves out .github, see qcc's third-party/llvm/README.md.
+# Tests the QISA patches for QCC, plus the upstream tests around them.
 name: qcc test
 
 on:
@@ -10,10 +6,6 @@ on:
     branches: [fullstaqd-qisa]
   push:
     branches: [fullstaqd-qisa]
-  # Keeps the ccache of fullstaqd-qisa alive: GitHub evicts caches that were not accessed for 7
-  # days. Note: GitHub disables scheduled workflows after 60 days without activity in the repo.
-  schedule:
-    - cron: "23 3 * * 1,4" # Mondays and Thursdays
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -68,9 +60,8 @@ jobs:
           restore-keys: |
             ccache-${{ runner.os }}-${{ runner.arch }}-
 
-      # Only what the tests need: the RISC-V target and clang (our patches touch a clang driver
-      # test). zlib, zstd and libxml2 are off as in qcc's LLVM presets, which also makes the build
-      # independent of the libraries on the runner image.
+      # Only what the tests need: the RISC-V target and clang (our patches touch a clang driver test). Roughly related
+      # to qcc's qcc-llvm-assertions preset (third-party/llvm/llvm-cmake-presets.json).
       - name: Configure
         run: |
           cmake -G Ninja -S llvm -B build \
@@ -90,11 +81,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
-      # Builds everything the test steps need. The check targets depend on the tools their tests
-      # use; LIT_OPTS=--no-execute builds those without running the tests yet.
-      #
-      # The step timeout stays below the job's, so the ccache is still saved when a cold build takes
-      # too long. A re-run then continues from there.
+      # LIT_OPTS=--no-execute prevents tests from execution. We just build and cache their dependencies here.
       - name: Build
         id: build
         timeout-minutes: 300
