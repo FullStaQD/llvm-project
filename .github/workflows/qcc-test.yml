@@ -1,4 +1,6 @@
 # Tests the QISA patches for QCC, plus the upstream tests around them.
+#
+# Currently: HiSEP-Q - a RISC-V Extension.
 name: qcc test
 
 on:
